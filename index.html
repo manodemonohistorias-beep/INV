@@ -1,0 +1,157 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Conteo de inventario</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/html5-qrcode/2.3.8/html5-qrcode.min.js"></script>
+<style>
+  body{margin:0;padding:16px;font-family:system-ui,sans-serif;background:#eef1f2;color:#14232b;max-width:480px;margin-inline:auto}
+  h1{font-size:1.3rem;margin:0 0 12px}
+  input,button{box-sizing:border-box;width:100%;font-size:1.1rem;padding:12px;margin:5px 0;border-radius:6px;border:1px solid #8a9aa3}
+  button{background:#0b5c75;color:#fff;border:0;font-weight:600}
+  button.sec{background:#fff;color:#0b5c75;border:1px solid #0b5c75}
+  #cantidad{font-size:2.2rem;text-align:center}
+  #info{font-weight:600;min-height:2.6em;margin:8px 0}
+  #estado{margin:8px 0}
+</style>
+</head>
+<body>
+<h1>Conteo de inventario</h1>
+
+<div id="inicio">
+  <input id="url" placeholder="URL de Apps Script (termina en /exec)">
+  <input id="pin" type="password" inputmode="numeric" placeholder="PIN">
+  <input id="usuario" placeholder="Tu nombre">
+  <button id="entrar">Entrar y descargar catálogo</button>
+</div>
+
+<div id="conteo" hidden>
+  <div id="lector"></div>
+  <button id="camara" class="sec">Encender cámara</button>
+  <input id="codigo" placeholder="Código (escaneado o escrito) y Enter" autocomplete="off">
+  <div id="info"></div>
+  <input id="cantidad" type="number" inputmode="decimal" min="0" step="any" placeholder="Cantidad">
+  <input id="ubicacion" placeholder="Ubicación">
+  <button id="guardar">Guardar conteo</button>
+  <button id="enviar" class="sec">Enviar pendientes y actualizar catálogo</button>
+</div>
+<div id="estado" role="status"></div>
+
+<script>
+const $ = id => document.getElementById(id);
+const leer = (k, def) => { try { return JSON.parse(localStorage.getItem(k)) ?? def; } catch { return def; } };
+const escribir = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch { aviso('No se pudo guardar en el celular'); } };
+
+let cfg = leer('cfg', {}), productos = leer('productos', {}), cola = leer('cola', []);
+let escaner = null, enviando = false;
+['url', 'pin', 'usuario'].forEach(k => $(k).value = cfg[k] || '');
+
+const aviso = t => $('estado').textContent = t;
+const pendientes = () => cola.length ? `Pendientes por enviar: ${cola.length}` : 'Todo enviado';
+
+async function api(datos) {
+  const r = await fetch(cfg.url, { method: 'POST', body: JSON.stringify({ ...datos, pin: cfg.pin }) });
+  const j = await r.json();
+  if (!j.ok) throw new Error(j.error);
+  return j;
+}
+
+async function sincronizar() {
+  if (enviando) return;
+  enviando = true;
+  try {
+    while (cola.length) {
+      await api(cola[0]);
+      cola.shift();
+      escribir('cola', cola);
+    }
+    aviso(pendientes());
+  } catch (e) {
+    aviso(`${pendientes()}. No se pudo enviar: ${e.message}`);
+  } finally {
+    enviando = false;
+  }
+}
+
+async function cargarCatalogo() {
+  productos = (await api({ accion: 'catalogo' })).productos;
+  escribir('productos', productos);
+}
+
+function mostrarConteo() {
+  $('inicio').hidden = true;
+  $('conteo').hidden = false;
+  aviso(pendientes());
+}
+
+$('entrar').onclick = async () => {
+  cfg = { url: $('url').value.trim(), pin: $('pin').value.trim(), usuario: $('usuario').value.trim() };
+  aviso('Descargando catálogo...');
+  try {
+    await cargarCatalogo();
+    escribir('cfg', cfg);
+    mostrarConteo();
+  } catch (e) {
+    aviso('No se pudo entrar: ' + e.message);
+  }
+};
+
+function seleccionar(codigo) {
+  codigo = codigo.trim();
+  if (!codigo) return;
+  $('codigo').value = codigo;
+  const p = productos[codigo];
+  $('info').textContent = p ? p[0] : 'Código no está en el ERP. Verifícalo antes de guardar.';
+  if (p && p[1]) $('ubicacion').value = p[1];
+  navigator.vibrate?.(80);
+  $('cantidad').value = '';
+  $('cantidad').focus();
+}
+
+$('camara').onclick = async () => {
+  if (escaner) return;
+  escaner = new Html5Qrcode('lector');
+  try {
+    await escaner.start({ facingMode: 'environment' }, { fps: 10, qrbox: { width: 260, height: 160 } }, texto => {
+      escaner.pause(true);
+      seleccionar(texto);
+    });
+    $('camara').hidden = true;
+  } catch (e) {
+    escaner = null;
+    aviso('No se pudo abrir la cámara. Revisa el permiso del navegador.');
+  }
+};
+
+$('codigo').onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); seleccionar($('codigo').value); } };
+$('codigo').oninput = () => $('info').textContent = '';
+$('cantidad').onkeydown = e => { if (e.key === 'Enter') $('guardar').click(); };
+
+$('guardar').onclick = () => {
+  const codigo = $('codigo').value.trim(), cantidad = $('cantidad').value;
+  if (!codigo || cantidad === '' || Number(cantidad) < 0) return aviso('Falta el código o la cantidad');
+  cola.push({
+    accion: 'guardar', id: Date.now() + '-' + Math.random().toString(36).slice(2, 8),
+    fecha: new Date().toISOString(), codigo, cantidad, ubicacion: $('ubicacion').value.trim(),
+    usuario: cfg.usuario, enErp: !!productos[codigo]
+  });
+  escribir('cola', cola);
+  ['codigo', 'cantidad', 'ubicacion'].forEach(k => $(k).value = '');
+  $('info').textContent = '';
+  if (escaner) escaner.resume(); else $('codigo').focus();
+  aviso('Guardado. ' + pendientes());
+  sincronizar();
+};
+
+$('enviar').onclick = async () => {
+  await sincronizar();
+  try { await cargarCatalogo(); aviso('Catálogo actualizado. ' + pendientes()); }
+  catch (e) { aviso('No se pudo actualizar: ' + e.message); }
+};
+
+window.addEventListener('online', sincronizar);
+if (cfg.url && Object.keys(productos).length) { mostrarConteo(); sincronizar(); }
+</script>
+</body>
+</html>
