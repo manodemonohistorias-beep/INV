@@ -11,9 +11,17 @@
   input,button{box-sizing:border-box;width:100%;font-size:1.1rem;padding:12px;margin:5px 0;border-radius:6px;border:1px solid #8a9aa3}
   button{background:#0b5c75;color:#fff;border:0;font-weight:600}
   button.sec{background:#fff;color:#0b5c75;border:1px solid #0b5c75}
+  #lector{width:100%;max-width:360px;margin:0 auto;border-radius:8px;overflow:hidden;background:#000}
+  #lector video{width:100%!important;height:auto!important;max-height:210px;object-fit:cover}
   #cantidad{font-size:2.2rem;text-align:center}
+  #cantidad.listo{border:3px solid #0b5c75;background:#f4fbfe}
+  #guardar{font-size:1.7rem;min-height:96px;margin:10px 0}
   #info{font-weight:600;min-height:2.6em;margin:8px 0}
   #estado{margin:8px 0}
+  #ok{position:fixed;inset:0;margin:auto;width:150px;height:150px;background:#fff;border-radius:28px;
+      box-shadow:0 8px 30px rgba(0,0,0,.3);display:flex;align-items:center;justify-content:center;
+      opacity:0;pointer-events:none;transition:opacity .2s;z-index:10}
+  #ok.ver{opacity:1}
 </style>
 </head>
 <body>
@@ -29,6 +37,7 @@
 <div id="conteo" hidden>
   <div id="lector"></div>
   <button id="camara" class="sec">Encender cámara</button>
+  <button id="reescanear" class="sec">Re-escanear código</button>
   <input id="codigo" placeholder="Código (escaneado o escrito) y Enter" autocomplete="off">
   <div id="info"></div>
   <input id="cantidad" type="number" inputmode="decimal" min="0" step="any" placeholder="Cantidad">
@@ -38,13 +47,19 @@
 </div>
 <div id="estado" role="status"></div>
 
+<div id="ok" aria-label="Guardado">
+  <svg width="90" height="90" viewBox="0 0 24 24" fill="none" stroke="#1e9e4a" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <path d="M4 12.5l5 5L20 6.5"/>
+  </svg>
+</div>
+
 <script>
 const $ = id => document.getElementById(id);
 const leer = (k, def) => { try { return JSON.parse(localStorage.getItem(k)) ?? def; } catch { return def; } };
 const escribir = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch { aviso('No se pudo guardar en el celular'); } };
 
 let cfg = leer('cfg', {}), productos = leer('productos', {}), cola = leer('cola', []);
-let escaner = null, enviando = false;
+let escaner = null, pausado = false, enviando = false, tOk = null;
 ['url', 'pin', 'usuario'].forEach(k => $(k).value = cfg[k] || '');
 
 const aviso = t => $('estado').textContent = t;
@@ -97,6 +112,14 @@ $('entrar').onclick = async () => {
   }
 };
 
+function pausarCamara() {
+  if (escaner && !pausado) { try { escaner.pause(true); pausado = true; } catch {} }
+}
+function reanudarCamara() {
+  if (escaner && pausado) { try { escaner.resume(); pausado = false; } catch {} }
+}
+
+// Al leer un código: llena los datos y pasa directo a la cantidad
 function seleccionar(codigo) {
   codigo = codigo.trim();
   if (!codigo) return;
@@ -106,17 +129,31 @@ function seleccionar(codigo) {
   if (p && p[1]) $('ubicacion').value = p[1];
   navigator.vibrate?.(80);
   $('cantidad').value = '';
-  $('cantidad').focus();
+  $('cantidad').classList.add('listo');
+  $('cantidad').focus({ preventScroll: true });
+  $('cantidad').scrollIntoView({ block: 'center', behavior: 'smooth' });
+}
+
+function limpiarCaptura() {
+  ['codigo', 'cantidad', 'ubicacion'].forEach(k => $(k).value = '');
+  $('info').textContent = '';
+  $('cantidad').classList.remove('listo');
 }
 
 $('camara').onclick = async () => {
   if (escaner) return;
   escaner = new Html5Qrcode('lector');
   try {
-    await escaner.start({ facingMode: 'environment' }, { fps: 10, qrbox: { width: 260, height: 160 } }, texto => {
-      escaner.pause(true);
-      seleccionar(texto);
-    });
+    await escaner.start(
+      { facingMode: 'environment' },
+      {
+        fps: 10,
+        aspectRatio: 1.7778,
+        qrbox: (ancho, alto) => ({ width: Math.round(ancho * 0.8), height: Math.round(alto * 0.7) })
+      },
+      texto => { pausarCamara(); seleccionar(texto); }
+    );
+    pausado = false;
     $('camara').hidden = true;
   } catch (e) {
     escaner = null;
@@ -124,9 +161,24 @@ $('camara').onclick = async () => {
   }
 };
 
+// Re-escanear: borra la captura actual y deja la cámara lista para otro código
+$('reescanear').onclick = () => {
+  limpiarCaptura();
+  if (escaner) { reanudarCamara(); window.scrollTo({ top: 0, behavior: 'smooth' }); }
+  else $('camara').click();
+};
+
 $('codigo').onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); seleccionar($('codigo').value); } };
 $('codigo').oninput = () => $('info').textContent = '';
 $('cantidad').onkeydown = e => { if (e.key === 'Enter') $('guardar').click(); };
+
+function confirmar() {
+  const ok = $('ok');
+  ok.classList.add('ver');
+  navigator.vibrate?.(40);
+  clearTimeout(tOk);
+  tOk = setTimeout(() => ok.classList.remove('ver'), 1200);
+}
 
 $('guardar').onclick = () => {
   const codigo = $('codigo').value.trim(), cantidad = $('cantidad').value;
@@ -137,9 +189,9 @@ $('guardar').onclick = () => {
     usuario: cfg.usuario, enErp: !!productos[codigo]
   });
   escribir('cola', cola);
-  ['codigo', 'cantidad', 'ubicacion'].forEach(k => $(k).value = '');
-  $('info').textContent = '';
-  if (escaner) escaner.resume(); else $('codigo').focus();
+  limpiarCaptura();
+  confirmar();
+  if (escaner) { reanudarCamara(); window.scrollTo({ top: 0, behavior: 'smooth' }); } else $('codigo').focus();
   aviso('Guardado. ' + pendientes());
   sincronizar();
 };
